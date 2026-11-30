@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 import yaml
 
 from jellyfin_client import JellyfinClient
-from rules import boundary_lock, next_gate
+from rules import boundary_lock, next_gate, MIN_EPISODE_SECONDS
 from stats import PlaybackStats
 from store import SettingsStore
 
@@ -134,27 +134,42 @@ class Guard:
         st = self._watch.get(f"{user_id}|{item_id}") or {}
         return bool(st.get("rewound"))
 
-    def _apply_pause_cap(self, user_id: str, records: list[dict]) -> list[dict]:
-        """单条记录时长 > 条目总时长且没检测到回看 -> 视为暂停/挂机，按总时长封顶。
+    def _normalize_records(self, user_id: str, records: list[dict]) -> list[dict]:
+        """暂停封顶 + 短试看不计集数。
 
         Playback Reporting 只在客户端上报“暂停”时才扣暂停时间；有些客户端
         暂停后不再上报进度，插件就会把挂机时间算成播放（22 分钟的集显示
         33 分钟）。这里用“总时长 + 是否发生过后退”来纠正：
         真回看（有后退）照常计入，挂机则封顶到总时长。
+
+        另外：只看了不到 2 分钟就换台（觉得不好看）的记录不计入集数；
+        条目本身总时长就 < 2 分钟的短片照常计入。
         """
         if not records:
             return records
         meta = self._item_meta(user_id, [r["item_id"] for r in records])
         out = []
         for r in records:
-            total = int((meta.get(r["item_id"]) or {}).get("total_secs") or 0)
+            m = meta.get(r["item_id"]) or {}
+            total = int(m.get("total_secs") or 0)
             rec = dict(r)
             if (total > 0 and r["secs"] > total + 30
                     and not self._rewound(user_id, r["item_id"])):
                 rec["secs"] = total
                 rec["capped"] = True
+            short_preview = r["secs"] < MIN_EPISODE_SECONDS
+            really_short_item = 0 < total < MIN_EPISODE_SECONDS
+            rec["counted"] = not (short_preview and not really_short_item)
             out.append(rec)
         return out
+
+    def _day_totals(self, user_id: str) -> tuple[int, int]:
+        """(计入集数, 今日分钟)，与看板同一口径。"""
+        start, end = self._day_range()
+        records = self._normalize_records(
+            user_id, self.stats.today_records(user_id, start, end))
+        return (sum(1 for r in records if r.get("counted", True)),
+                sum(r["secs"] for r in records) // 60)
 
     # ----- main loop ---------------------------------------------------
     def _day_range(self):
@@ -301,7 +316,7 @@ class Guard:
             rule["manual_locked"] = False  # 显式放行盖过手动锁
             self._ensure_bonus_day(rule)
             if int(rule.get("bonus_eps", 0) or 0) <= 0:
-                eps, _ = self.stats.today(user_id, *self._day_range())
+                eps, _ = self._day_totals(user_id)
                 rule["bonus_eps_base"] = eps
             rule["bonus_eps"] = int(rule.get("bonus_eps", 0) or 0) + 1
             if self.status.get(user_id, {}).get("locked"):
@@ -315,7 +330,7 @@ class Guard:
             rule["manual_locked"] = False  # 显式放行盖过手动锁
             self._ensure_bonus_day(rule)
             if int(rule.get("bonus_min", 0) or 0) <= 0:
-                _, mins = self.stats.today(user_id, *self._day_range())
+                _, mins = self._day_totals(user_id)
                 rule["bonus_min_base"] = mins
             rule["bonus_min"] = int(rule.get("bonus_min", 0) or 0) + minutes
             if self.status.get(user_id, {}).get("locked"):
@@ -447,7 +462,8 @@ class Guard:
             series = m.get("series") or r.get("name") or "未知节目"
             episodes.append({"series": series, "played": r["secs"],
                              "total": int(m.get("total_secs") or 0),
-                             "meta_ok": bool(m), "capped": bool(r.get("capped"))})
+                             "meta_ok": bool(m), "capped": bool(r.get("capped")),
+                             "counted": bool(r.get("counted", True))})
         return episodes
 
     def _check_user_locked(self, user_id: str, playing: dict | None = None) -> dict:
@@ -458,10 +474,10 @@ class Guard:
         # 单快照：今日和本次都从同一批明细行算，避免两次查询之间
         # 正在播的记录又涨了几分钟导致两边对不上。
         records = self.stats.today_records(user_id, start, end)
-        records = self._apply_pause_cap(user_id, records)
-        rows_all = [(r["ts"], r["secs"]) for r in records]
-        day_eps = len(rows_all)
-        day_mins = sum(s for _, s in rows_all) // 60
+        records = self._normalize_records(user_id, records)
+        day_secs = sum(r["secs"] for r in records)
+        day_eps = sum(1 for r in records if r.get("counted", True))
+        day_mins = day_secs // 60
         max_eps, soft_b, hard_c, min_a = self.settings.effective_limits(user_id)
         day = self.settings.today_rule(user_id)
         max_sess = int(day.get("max_sessions", 0) or 0)
@@ -471,12 +487,13 @@ class Guard:
 
         if self.settings.get_user(user_id).get("manual_locked"):
             since = self._parse(sess.get("since"))
-            cur = [r for r in rows_all if since is None or r[0] >= since]
+            cur_recs = [r for r in records if since is None or r["ts"] >= since]
             st = {
-                "sess_eps": len(cur), "sess_mins": sum(s for _, s in cur) // 60,
-                "sess_secs": sum(s for _, s in cur),
+                "sess_eps": sum(1 for r in cur_recs if r.get("counted", True)),
+                "sess_mins": sum(r["secs"] for r in cur_recs) // 60,
+                "sess_secs": sum(r["secs"] for r in cur_recs),
                 "day_eps": day_eps, "day_mins": day_mins,
-                "day_secs": sum(s for _, s in rows_all),
+                "day_secs": day_secs,
                 "ongoing": bool(playing) and user_id in (playing or {}),
                 "max_eps": max_eps, "soft_b": soft_b, "hard_c": hard_c,
                 "min_a": min_a, "est_next": 0, "est_src": "",
@@ -489,9 +506,7 @@ class Guard:
                 "reason": "手动锁定（立即锁），点撤销立即锁恢复",
                 "folders": self.client.get_enabled_folders(user_id),
             }
-            since_d = self._parse(sess.get("since"))
-            cur_m = [r for r in records if since_d is None or r["ts"] >= since_d]
-            st["episodes"] = self._build_episodes(user_id, cur_m)
+            st["episodes"] = self._build_episodes(user_id, cur_recs)
             self._apply_folders(user_id, st["folders"], locked=True, reason=st["reason"])
             self._enforce_stop(user_id, sess, playing, manual=True)
             self.status[user_id] = st
@@ -500,13 +515,13 @@ class Guard:
         bonus_eps, bonus_min = self.bonus_remaining(user_id, day_eps, day_mins)
         if bonus_eps > 0 or bonus_min > 0:
             since = self._parse(sess.get("since"))
-            cur = [r for r in rows_all if since is None or r[0] >= since]
             cur_recs = [r for r in records if since is None or r["ts"] >= since]
             st = {
-                "sess_eps": len(cur), "sess_mins": sum(s for _, s in cur) // 60,
-                "sess_secs": sum(s for _, s in cur),
+                "sess_eps": sum(1 for r in cur_recs if r.get("counted", True)),
+                "sess_mins": sum(r["secs"] for r in cur_recs) // 60,
+                "sess_secs": sum(r["secs"] for r in cur_recs),
                 "day_eps": day_eps, "day_mins": day_mins,
-                "day_secs": sum(s for _, s in rows_all),
+                "day_secs": day_secs,
                 "ongoing": bool(playing) and user_id in (playing or {}),
                 "max_eps": max_eps, "soft_b": soft_b, "hard_c": hard_c,
                 "min_a": min_a, "est_next": 0, "est_src": "",
@@ -535,11 +550,11 @@ class Guard:
         open_round = bool(sess.get("open", True))
         since = self._parse(sess.get("since"))
         if open_round:
-            cur = [r for r in rows_all if since is None or r[0] >= since]
+            cur_recs = [r for r in records if since is None or r["ts"] >= since]
         else:
-            cur = []  # 轮已结束：锁后还播的尾巴不计入任何一轮
-        sess_eps = len(cur)
-        sess_mins = sum(s for _, s in cur) // 60
+            cur_recs = []  # 轮已结束：锁后还播的尾巴不计入任何一轮
+        sess_eps = sum(1 for r in cur_recs if r.get("counted", True))
+        sess_mins = sum(r["secs"] for r in cur_recs) // 60
         locked, reason = False, ""
         abc_fired = False
         est_next, est_src = 0, ""
@@ -547,7 +562,6 @@ class Guard:
             locked, reason = boundary_lock(sess_eps, sess_mins, max_eps, soft_b, min_a)
             abc_fired = locked
             if not locked and hard_c > 0 and sess_mins > 0:
-                cur_recs = [r for r in records if since is None or r["ts"] >= since]
                 last_rec = cur_recs[-1] if cur_recs else {}
                 est_next, est_src = self.estimate_next_minutes(
                     user_id, str(last_rec.get("item_id") or ""),
@@ -586,7 +600,7 @@ class Guard:
             sess["open"] = False
             sess["last_eps"] = sess_eps
             sess["last_mins"] = sess_mins
-            sess["last_secs"] = sum(s for _, s in cur)
+            sess["last_secs"] = sum(r["secs"] for r in cur_recs)
             # 记下触发那一刻正在播的那集：它允许播完（你的规则），
             # 客户端“自动连播”起播的下一集将被立刻中断。
             try:
@@ -619,16 +633,16 @@ class Guard:
         # 展示：开轮显示实时累计；关轮显示冻结数字；配额用完则本轮即全天。
         if sess.get("open", True) or sess.get("last_eps") is None:
             disp_eps, disp_mins = sess_eps, sess_mins
-            disp_secs = sum(s for _, s in cur)
+            disp_secs = sum(r["secs"] for r in cur_recs)
         elif max_sess > 0 and used >= max_sess:
-            disp_eps, disp_mins, disp_secs = day_eps, day_mins, sum(s for _, s in rows_all)
+            disp_eps, disp_mins, disp_secs = day_eps, day_mins, day_secs
         else:
             disp_eps, disp_mins = sess["last_eps"], sess["last_mins"]
             disp_secs = sess.get("last_secs") or disp_mins * 60
         st = {
             "sess_eps": disp_eps, "sess_mins": disp_mins, "sess_secs": disp_secs,
             "day_eps": day_eps, "day_mins": day_mins,
-            "day_secs": sum(s for _, s in rows_all),
+            "day_secs": day_secs,
             "ongoing": bool(playing) and user_id in (playing or {}),
             "max_eps": max_eps, "soft_b": soft_b, "hard_c": hard_c,
             "min_a": min_a, "est_next": est_next, "est_src": est_src,

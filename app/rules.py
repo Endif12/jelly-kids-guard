@@ -25,8 +25,9 @@ from datetime import datetime, timedelta
 
 #:，两次播放记录相隔超过该分钟数即算另一次观看（用于“今日观看次数”）。
 IDLE_MINUTES = 30
-#: 单次观看总时长低于该分钟数不计入“次数”（误触几分钟不算用掉一次）。
-MIN_COUNTED_MINUTES = 3
+#: 单条播放记录短于该秒数且条目本身不短于该时长 -> 视为“试看后换台”，
+#: 不计入集数（条目总时长本身就 < 2 分钟的短片照常计入）。
+MIN_EPISODE_SECONDS = 120
 
 
 def boundary_lock(eps: int, mins: int, max_eps: int, soft_b: int,

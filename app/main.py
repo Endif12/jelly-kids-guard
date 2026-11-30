@@ -189,6 +189,8 @@ def user_card(box, user_id: str):
                     notes.append("未取到条目信息")
                 if e.get("capped"):
                     notes.append("暂停/挂机已扣除")
+                if not e.get("counted", True):
+                    notes.append("不足 2 分钟，不计集数")
                 if notes:
                     suffix = "｜" + "，".join(notes)
                 ui.label(f"{e['series']}：{fmt_dur(e.get('played', 0))} / {total}{suffix}"
