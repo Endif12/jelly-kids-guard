@@ -20,6 +20,10 @@ from store import COUNT_SCOPES, WEEKDAYS, SettingsStore
 
 DATA_DIR = os.environ.get("DATA_DIR", "data")
 os.makedirs(DATA_DIR, exist_ok=True)
+
+# 界面版本号：每次改动 +0.1（v1.0 -> v1.1 -> ... -> v1.9 -> v2.0）。
+APP_VERSION = "1.0"
+
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("kids-guard")
@@ -337,8 +341,10 @@ def index():
 
     ui.timer(15.0, poll_due)
     ui.timer(1.0, bootstrap, once=True)
-    ui.label(f"版本 {os.environ.get('APP_VERSION', 'dev')[:8]}").classes(
-        "text-xs text-gray-400 mt-2")
+    ver = ui.label(f"版本 v{APP_VERSION}").classes("text-xs text-gray-400 mt-2")
+    build = os.environ.get("BUILD_SHA", "")
+    if build and build != "dev":
+        ver.tooltip(f"构建 {build[:8]}")
 
 
 def poll_due():
