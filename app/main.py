@@ -22,7 +22,7 @@ DATA_DIR = os.environ.get("DATA_DIR", "data")
 os.makedirs(DATA_DIR, exist_ok=True)
 
 # 界面版本号：每次改动 +0.1（v1.0 -> v1.1 -> ... -> v1.9 -> v2.0）。
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s [%(levelname)s] %(message)s")
@@ -181,24 +181,33 @@ def user_card(box, user_id: str):
                 ui.button("立即锁", color="red", on_click=lambda: do_hardlock(user_id))
                 if "手动锁定" in st.get("reason", ""):
                     ui.button("撤销立即锁", color="green", on_click=lambda: do_undo_lock(user_id))
-        eps = st.get("episodes") or []
-        if eps:
+        groups = st.get("episode_groups") or []
+        if not groups and st.get("episodes"):
+            groups = [{"label": "", "episodes": st["episodes"]}]
+        if groups:
             ui.label("明细时长（播放时长 / 总时长）").classes(
                 "text-xs text-gray-500 mt-2 break-words")
-            for e in eps[-50:]:
-                total = fmt_dur(e["total"]) if e.get("total") else "未知"
-                suffix = ""
-                notes = []
-                if not e.get("meta_ok"):
-                    notes.append("未取到条目信息")
-                if e.get("capped"):
-                    notes.append("暂停/挂机已扣除")
-                if not e.get("counted", True):
-                    notes.append("不足 2 分钟，不计集数")
-                if notes:
-                    suffix = "｜" + "，".join(notes)
-                ui.label(f"{e['series']}：{fmt_dur(e.get('played', 0))} / {total}{suffix}"
-                         ).classes("text-sm break-words")
+            for g in groups[-20:]:
+                if g.get("label"):
+                    head = g["label"]
+                    if g.get("eps") is not None:
+                        head += f"（{g.get('eps', 0)} 集 / {fmt_dur(g.get('secs', 0))}）"
+                    ui.label(head).classes(
+                        "text-xs font-bold text-gray-600 mt-1 break-words")
+                for e in (g.get("episodes") or [])[-50:]:
+                    total = fmt_dur(e["total"]) if e.get("total") else "未知"
+                    suffix = ""
+                    notes = []
+                    if not e.get("meta_ok"):
+                        notes.append("未取到条目信息")
+                    if e.get("capped"):
+                        notes.append("暂停/挂机已扣除")
+                    if not e.get("counted", True):
+                        notes.append("不足 2 分钟，不计集数")
+                    if notes:
+                        suffix = "｜" + "，".join(notes)
+                    ui.label(f"{e['series']}：{fmt_dur(e.get('played', 0))} / {total}{suffix}"
+                             ).classes("text-sm break-words")
 
 
 _refresh_lock = asyncio.Lock()

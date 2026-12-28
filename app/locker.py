@@ -196,7 +196,8 @@ class Guard:
                                  "last_eps": None, "last_mins": None,
                                  "last_secs": None, "last_since": None,
                                  "locked_item": None, "last_reason": None,
-                                 "last_est": 0, "last_est_src": "", "last_at": ""})
+                                 "last_est": 0, "last_est_src": "", "last_at": "",
+                                 "rounds": []})
                     if rule.get("enabled"):
                         backup = self._recall(uid)
                         if backup:
@@ -258,14 +259,16 @@ class Guard:
                                       "last_eps": None, "last_mins": None,
                                       "last_secs": None, "last_since": None,
                                       "locked_item": None, "last_reason": None,
-                                      "last_est": 0, "last_est_src": "", "last_at": ""})
+                                      "last_est": 0, "last_est_src": "", "last_at": "",
+                                      "rounds": []})
+        st.setdefault("rounds", [])
         today = self.settings.today_key()
         if st.get("date") != today:
             st.update({"date": today, "used": 0, "since": None, "cooldown_until": None,
                        "open": True, "last_eps": None, "last_mins": None,
                        "last_secs": None, "last_since": None, "locked_item": None,
                        "last_reason": None, "last_est": 0, "last_est_src": "",
-                       "last_at": ""})
+                       "last_at": "", "rounds": []})
         # 旧版本 settings.json 缺 open/since 字段时会出现
         # “轮开着、起点未知、但次数已消耗”的矛盾状态：把本轮起点定为现在，
         # 避免把今天全部记录再算一轮、重复触发。
@@ -363,6 +366,7 @@ class Guard:
                          "last_secs": None, "last_since": None,
                          "locked_item": None, "last_reason": None,
                          "last_est": 0, "last_est_src": "", "last_at": "",
+                         "rounds": [],
                          "date": self.settings.today_key()})
             self.settings.save()
             backup = self._recall(user_id)
@@ -435,21 +439,73 @@ class Guard:
                 out[iid] = cached[1]
         return out
 
-    def _episode_window(self, sess: dict, max_sess: int,
-                        used: int, records: list[dict]) -> list[dict]:
-        """挑出与看板“本次”口径一致的那批记录（按转换后的最终状态选窗）."""
-        open_now = bool(sess.get("open", True))
-        since = self._parse(sess.get("since"))
-        if open_now:
-            return [r for r in records if since is None or r["ts"] >= since]
-        if max_sess > 0 and used >= max_sess:
-            return list(records)  # 配额用完：本次=今日
-        # 冷却中：显示刚结束那一轮 [last_since, since)
-        last_since = self._parse(sess.get("last_since"))
-        sel = [r for r in records
-               if (last_since is None or r["ts"] >= last_since)
-               and (since is not None and r["ts"] < since)]
-        return sel or list(records)
+    _CN_NUM = "一二三四五六七八九十"
+
+    def _cn_ordinal(self, n: int) -> str:
+        if n <= 10:
+            return f"第{self._CN_NUM[n - 1]}次"
+        if n < 20:
+            return f"第十{self._CN_NUM[n - 11]}次"
+        tens, ones = divmod(n, 10)
+        head = "十" if tens == 1 else f"{self._CN_NUM[tens - 1]}十"
+        return f"第{head}{self._CN_NUM[ones - 1] if ones else ''}次"
+
+    def _round_windows(self, sess: dict) -> list[dict]:
+        """今日各次观看的时间窗（按时间顺序，含当前轮）。
+
+        旧版 settings.json 没有 rounds 列表时，用 last_since/since 还原
+        刚结束的那一轮，再早的记录会归到第一段。
+        """
+        windows = [{"since": self._parse(r.get("since")),
+                    "until": self._parse(r.get("until"))}
+                   for r in (sess.get("rounds") or []) if isinstance(r, dict)]
+        if not windows and sess.get("last_since") and sess.get("last_eps") is not None:
+            windows.append({"since": self._parse(sess.get("last_since")),
+                            "until": self._parse(sess.get("since"))})
+        if sess.get("open", True):
+            windows.append({"since": self._parse(sess.get("since")), "until": None})
+        if not windows:
+            windows = [{"since": None, "until": None}]
+        return windows
+
+    def _episode_groups(self, user_id: str, sess: dict,
+                        records: list[dict]) -> list[dict]:
+        """把今日记录按“第几次”分段，供看板明细分组展示。"""
+        if not records:
+            return []
+        windows = self._round_windows(sess)
+        first_since = windows[0].get("since") if windows else None
+        if (first_since is not None
+                and any(r["ts"] < first_since for r in records)):
+            windows.insert(0, {"since": None, "until": first_since})
+        buckets: list[list[dict]] = [[] for _ in windows]
+        for r in records:
+            idx = 0
+            for i, w in enumerate(windows):
+                s = w.get("since")
+                if s is None or r["ts"] >= s:
+                    idx = i
+            buckets[idx].append(r)
+        groups = []
+        n = 0
+        for recs in buckets:
+            if not recs:
+                continue
+            recs = sorted(recs, key=lambda r: r["ts"])
+            n += 1
+            groups.append({
+                "label": self._cn_ordinal(n),
+                "eps": sum(1 for r in recs if r.get("counted", True)),
+                "secs": sum(r["secs"] for r in recs),
+                "episodes": self._build_episodes(user_id, recs),
+            })
+        return groups
+
+    def _attach_episodes(self, st: dict, user_id: str, sess: dict,
+                         records: list[dict]):
+        groups = self._episode_groups(user_id, sess, records)
+        st["episode_groups"] = groups
+        st["episodes"] = [e for g in groups for e in g["episodes"]]
 
     def _build_episodes(self, user_id: str, records: list[dict]) -> list[dict]:
         """把记录转成看板明细行：剧名（海报页标题）+ 播放时长/总时长."""
@@ -506,7 +562,7 @@ class Guard:
                 "reason": "手动锁定（立即锁），点撤销立即锁恢复",
                 "folders": self.client.get_enabled_folders(user_id),
             }
-            st["episodes"] = self._build_episodes(user_id, cur_recs)
+            self._attach_episodes(st, user_id, sess, records)
             self._apply_folders(user_id, st["folders"], locked=True, reason=st["reason"])
             self._enforce_stop(user_id, sess, playing, manual=True)
             self.status[user_id] = st
@@ -536,7 +592,7 @@ class Guard:
                     ([f"剩约 {bonus_min} 分钟"] if bonus_min else [])) + "），本次播完前不锁"),
                 "folders": self.client.get_enabled_folders(user_id),
             }
-            st["episodes"] = self._build_episodes(user_id, cur_recs)
+            self._attach_episodes(st, user_id, sess, records)
             self._apply_folders(user_id, st["folders"], locked=False)
             self.status[user_id] = st
             return st
@@ -595,8 +651,15 @@ class Guard:
             # ABC 触发 = 这一轮结束：冻结数字、记次数、关轮
             used += 1
             sess["used"] = used
-            sess["last_since"] = sess.get("since")  # 刚结束这轮的起点，明细展示用
-            sess["since"] = now.isoformat(timespec="seconds")
+            round_start = sess.get("since")
+            round_end = now.isoformat(timespec="seconds")
+            sess.setdefault("rounds", []).append({
+                "since": round_start, "until": round_end,
+                "eps": sess_eps, "mins": sess_mins,
+                "secs": sum(r["secs"] for r in cur_recs),
+            })
+            sess["last_since"] = round_start  # 刚结束这轮的起点，明细展示用
+            sess["since"] = round_end
             sess["open"] = False
             sess["last_eps"] = sess_eps
             sess["last_mins"] = sess_mins
@@ -630,12 +693,11 @@ class Guard:
             # 软锁管不住已在播放器里的“自动连播”：被锁后起播的新集直接中断
             self._enforce_stop(user_id, sess, playing)
 
-        # 展示：开轮显示实时累计；关轮显示冻结数字；配额用完则本轮即全天。
+        # 展示：开轮显示实时累计；关轮显示刚结束这一轮的冻结数字。
+        # “本次”永远只代表这一次观看，不与今日合计混用。
         if sess.get("open", True) or sess.get("last_eps") is None:
             disp_eps, disp_mins = sess_eps, sess_mins
             disp_secs = sum(r["secs"] for r in cur_recs)
-        elif max_sess > 0 and used >= max_sess:
-            disp_eps, disp_mins, disp_secs = day_eps, day_mins, day_secs
         else:
             disp_eps, disp_mins = sess["last_eps"], sess["last_mins"]
             disp_secs = sess.get("last_secs") or disp_mins * 60
@@ -657,8 +719,7 @@ class Guard:
             "locked": locked, "reason": reason,
             "folders": folders,
         }
-        st["episodes"] = self._build_episodes(
-            user_id, self._episode_window(sess, max_sess, used, records))
+        self._attach_episodes(st, user_id, sess, records)
         self.status[user_id] = st
         return st
 
